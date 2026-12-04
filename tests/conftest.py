@@ -8,6 +8,7 @@ Tests marked "hw" run only against a real device, see test_hw.py.
 import asyncio
 import os
 import pty
+import select
 import struct
 import threading
 import tty
@@ -111,15 +112,15 @@ class FakeLirc:
         else:
             os.write(self.master, data)
 
-    def sent(self):
-        """Returns the u32 values transmitted so far."""
-        os.set_blocking(self.master, False)
-        try:
-            data = os.read(self.master, 65536)
-        except BlockingIOError:
-            data = b""
-        finally:
-            os.set_blocking(self.master, True)
+    def sent(self, quiet=0.1):
+        """Returns the u32 values transmitted so far.
+
+        A PTY passes data on asynchronously, so one read may miss the latest
+        writes: reads until nothing more arrives for quiet seconds.
+        """
+        data = b""
+        while select.select([self.master], [], [], quiet)[0]:
+            data += os.read(self.master, 65536)
         return [v for (v,) in struct.iter_unpack("I", data)]
 
     def close(self):
