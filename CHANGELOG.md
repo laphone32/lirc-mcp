@@ -1,6 +1,6 @@
 # Changelog
 
-## 0.1.0 (unreleased)
+## 0.1.0 (2026-12-04)
 
 First release.
 
@@ -11,4 +11,6 @@ First release.
   verified against sysfs.
 - `ir_send` accepts `ir-ctl` text and repeats; optional carrier measurement;
   cancellable calls.
+- One send or carrier measurement per device at a time; the capture directory
+  is checked at startup.
 - `--log` audit log, `--resolve`, `--scan` with USB diagnosis, `--version`.
