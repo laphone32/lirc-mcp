@@ -1,0 +1,88 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  lint:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: astral-sh/setup-uv@v6
+        with:
+          python-version: "3.13"
+      - run: uv run --extra dev ruff check .
+      - run: uv run --extra dev ruff format --check .
+      - run: uv run --extra dev black --check .
+      # Google's Python style guide config, from its canonical location
+      - run: curl -fsSL https://google.github.io/styleguide/pylintrc -o .pylintrc
+      - run: uv run --extra dev pylint src tests
+
+  test:
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        python: ["3.10", "3.11", "3.12", "3.13", "3.14"]
+    steps:
+      - uses: actions/checkout@v4
+      - uses: astral-sh/setup-uv@v6
+        with:
+          python-version: ${{ matrix.python }}
+      - run: uv run --extra dev pytest -ra
+
+  # Real kernel ioctls through the rc-loopback device, if the runner's kernel
+  # has it; otherwise the job only reports that it was skipped.
+  loopback:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: astral-sh/setup-uv@v6
+        with:
+          python-version: "3.13"
+      - name: Load rc-loopback
+        id: loopback
+        run: |
+          sudo modprobe rc-loopback 2>/dev/null ||
+            { sudo apt-get install -y -qq "linux-modules-extra-$(uname -r)" >/dev/null 2>&1 &&
+              sudo modprobe rc-loopback 2>/dev/null; } || true
+          for rc in /sys/class/rc/rc*; do
+            grep -qx 'DRV_NAME=rc-loopback' "$rc/uevent" 2>/dev/null || continue
+            node="$(basename "$(ls -d "$rc"/lirc* 2>/dev/null | head -1)")"
+            [ -n "$node" ] || continue
+            sudo chmod a+rw "/dev/$node"
+            echo "device=/dev/$node" >> "$GITHUB_OUTPUT"
+          done
+      - name: Hardware tests
+        if: steps.loopback.outputs.device != ''
+        env:
+          LIRC_MCP_TEST_DEVICE: ${{ steps.loopback.outputs.device }}
+        run: uv run --extra dev pytest -ra -m hw
+      - name: Report skip
+        if: steps.loopback.outputs.device == ''
+        run: echo "::notice::rc-loopback is not available on this runner; hardware tests skipped"
+
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: astral-sh/setup-uv@v6
+      - run: uv build
+      - name: Run the built wheel
+        run: |
+          uvx --from dist/*.whl lirc-mcp --version
+          uvx --from dist/*.whl lirc-mcp --scan
+      - uses: actions/upload-artifact@v4
+        with:
+          name: dist
+          path: dist/
