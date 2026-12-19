@@ -9,6 +9,9 @@ Stopping the server is what takes the access away.
 Usage:
   lirc-mcp --device SPEC [--device SPEC ...] [--capture-dir DIR] [--log FILE]
                                     run as an MCP stdio server
+  lirc-mcp --device SPEC ... --http HOST:PORT [--token-file FILE]
+           [--allowed-host HOST ...]
+                                    serve MCP clients over HTTP instead
   lirc-mcp --resolve --device SPEC ...
                                     check the devices, print pinned SPECs
   lirc-mcp --scan                   list the USB LIRC devices of this host
@@ -39,7 +42,7 @@ try:  # pydantic (used by mcp) needs this TypedDict before Python 3.12
 except ImportError:  # pragma: no cover
     from typing import TypedDict
 
-from lirc_mcp import __version__, lirc_dev
+from lirc_mcp import __version__, http_transport, lirc_dev
 
 SYSFS_CLASS = "/sys/class"
 SYSFS_USB_DEVICES = "/sys/bus/usb/devices"
@@ -837,8 +840,11 @@ def _receive(target, duration, gap, *, first_only, measure, stop):
         raise DeviceError(str(e)) from e
 
 
-def build_server(devices, capture_dir=None, log=None):
-    """Returns the MCP server for {alias: device} (tests call its tools)."""
+def build_server(devices, capture_dir=None, log=None, tokens=None):
+    """Returns the MCP server for {alias: device} (tests call its tools).
+
+    tokens, {client name: token}, are required of HTTP clients if given.
+    """
     # pylint: disable=import-outside-toplevel,too-many-statements
     import anyio.to_thread
     from mcp.server import MCPServer
@@ -856,6 +862,7 @@ def build_server(devices, capture_dir=None, log=None):
             " takes ir-ctl text such as a line of a capture file. capture"
             " records many bursts to a file."
         ),
+        **(http_transport.auth_options(tokens) if tokens else {}),
     )
 
     def measuring(target, alias, measure):
@@ -866,6 +873,9 @@ def build_server(devices, capture_dir=None, log=None):
 
     def guard(tool, args, fn):
         """Runs a tool: logs it, turns failures into tool errors."""
+        client = http_transport.current_client()
+        if client:
+            args = {"client": client, **args}
         try:
             result = fn()
         except (DeviceError, lirc_dev.LircError, OSError, ValueError) as e:
@@ -1207,6 +1217,25 @@ def scan():
         print_usb_diagnosis()
 
 
+def _http_options(args):
+    """Checks the HTTP options; returns address, hosts and tokens."""
+    address = http_transport.parse_address(args.http)
+    if not args.token_file and not address.is_loopback:
+        raise http_transport.HttpConfigError(
+            f"--http {args.http} can be reached from other hosts: give a"
+            " --token-file, or listen on 127.0.0.1"
+        )
+    return {
+        "address": address,
+        "hosts": http_transport.allowed_hosts(address, args.allowed_host),
+        "tokens": (
+            http_transport.load_tokens(args.token_file)
+            if args.token_file
+            else {}
+        ),
+    }
+
+
 def main():
     """Command line entry point."""
     parser = argparse.ArgumentParser(
@@ -1240,6 +1269,26 @@ def main():
     parser.add_argument(
         "--version", action="version", version=f"lirc-mcp {__version__}"
     )
+    parser.add_argument(
+        "--http",
+        metavar="HOST:PORT",
+        help="serve over HTTP on this address instead of stdio"
+        " (0.0.0.0: all IPv4 interfaces)",
+    )
+    parser.add_argument(
+        "--token-file",
+        metavar="FILE",
+        help="the HTTP clients allowed to connect, one 'NAME TOKEN' per line;"
+        " required unless --http is a loopback address",
+    )
+    parser.add_argument(
+        "--allowed-host",
+        action="append",
+        default=[],
+        metavar="HOST",
+        help="another name or address by which HTTP clients reach this server"
+        " (repeatable); this is not a list of clients",
+    )
     args = parser.parse_args()
 
     if args.scan:
@@ -1247,6 +1296,13 @@ def main():
         return 0
     if not args.device:
         parser.error("at least one --device is required (or use --scan)")
+    if not args.http and (args.token_file or args.allowed_host):
+        parser.error("--token-file and --allowed-host need --http")
+    try:
+        http = _http_options(args) if args.http else None
+    except http_transport.HttpConfigError as e:
+        print(f"lirc-mcp: {e}", file=sys.stderr)
+        return 1
     try:
         devices = load_devices(args.device, require_present=args.resolve)
     except (SpecError, DeviceError) as e:
@@ -1281,8 +1337,20 @@ def main():
         pid=os.getpid(),
         devices=[format_spec(a, d) for a, d in devices.items()],
         warnings=warnings,
+        **(
+            {"listen": str(http["address"]), "clients": sorted(http["tokens"])}
+            if http
+            else {}
+        ),
     )
-    build_server(devices, args.capture_dir, log).run()
+    if http:
+        http_transport.serve(
+            build_server(devices, args.capture_dir, log, http["tokens"]),
+            http["address"],
+            http["hosts"],
+        )
+    else:
+        build_server(devices, args.capture_dir, log).run()
     return 0
 
 

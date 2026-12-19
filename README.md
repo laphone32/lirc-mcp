@@ -7,7 +7,11 @@ send it, and record it to files.
 It talks to the kernel's LIRC interface (`/dev/lircN`), so it works with any IR
 device that has a kernel driver: USB transceivers such as the IR Toy / Irdroid
 (`ir_toy`), Windows Media Center receivers (`mceusb`), GPIO IR on a Raspberry
-Pi, and more. The only runtime dependency is the MCP Python SDK.
+Pi, and more. Its only runtime dependencies are the MCP Python SDK and uvicorn,
+which the SDK needs anyway.
+
+It runs on the host that has the IR device, started by an MCP client there, or
+[over HTTP](#over-http-from-other-hosts) for clients on other hosts.
 
 ## Safety model
 
@@ -23,6 +27,8 @@ Pi, and more. The only runtime dependency is the MCP Python SDK.
   write.
 - **Captures.** Files are created only in `--capture-dir`, never following
   symlinks or overwriting. The agent must not be able to write above it.
+- **Local by default.** With `--http`, it refuses to listen on a network address
+  without client tokens (see [over HTTP](#over-http-from-other-hosts)).
 - **Limits.** Sizes, durations and repeats are capped (see `list_devices`).
 - **One at a time.** A second send or carrier measurement on a busy device is
   refused. Plain receiving is not limited, though a measurement may affect what
@@ -77,6 +83,7 @@ then run `lirc-mcp`.
 
 ```
 lirc-mcp --device SPEC [--device SPEC ...] [--capture-dir DIR] [--log FILE]
+lirc-mcp --device SPEC ... --http HOST:PORT [--token-file FILE] [--allowed-host HOST ...]
 lirc-mcp --resolve --device SPEC ...   # check devices, print the pinned SPECs
 lirc-mcp --scan                        # list USB LIRC devices (or why none)
 lirc-mcp --version
@@ -135,6 +142,84 @@ sbx mcp load ir --sandbox my-sandbox
 To use `capture`, also pass `--args=--capture-dir --args=DIR`, where `DIR` is in
 a folder shared with the sandbox at the same path.
 
+### Over HTTP, from other hosts
+
+Run one server on each host that has IR devices. It serves all its clients from
+one process, so they share its devices, limits and audit log.
+
+1. On the IR host, give each client a name and a token:
+
+   ```sh
+   mkdir -p ~/.config/lirc-mcp
+   touch ~/.config/lirc-mcp/tokens && chmod 600 ~/.config/lirc-mcp/tokens
+   echo "laptop $(openssl rand -hex 32)" >> ~/.config/lirc-mcp/tokens
+   ```
+
+2. Start the server there (`uv tool install
+   git+https://github.com/laphone32/lirc-mcp` installs the command):
+
+   ```sh
+   lirc-mcp --device tv=usb:04d8:f58b:352:send \
+       --http 0.0.0.0:8765 --token-file ~/.config/lirc-mcp/tokens
+   ```
+
+3. On each client, add every IR host under its own name, with its token:
+
+   ```sh
+   claude mcp add --transport http ir-livingroom http://livingroom:8765/mcp \
+       --header "Authorization: Bearer TOKEN"
+   ```
+
+| Option | Meaning |
+|---|---|
+| `--http HOST:PORT` | Address to listen on; `0.0.0.0` is all IPv4 interfaces. The URL path is `/mcp`. |
+| `--token-file FILE` | The clients allowed to connect, one `NAME TOKEN` per line, readable only by its owner. Required unless `HOST` is a loopback address. It is read at startup: to revoke a token, remove its line and restart. |
+| `--allowed-host HOST[:PORT]` | Another name or address by which clients reach this server (repeatable). It is *not* a list of clients. |
+
+Clients may use `localhost`, the host's own name (as `hostname` prints it) or the
+address in `--http`. Any other name in the URL, such as the LAN address when
+listening on `0.0.0.0`, `NAME.local`, or the name of a reverse proxy, must be
+given with `--allowed-host`; otherwise the server answers `421`.
+
+Good to know:
+
+- **There is no encryption.** Tokens and calls can be read on the network. Use a
+  network you trust, or a VPN, an SSH tunnel or a reverse proxy with TLS. Never
+  expose the port to the internet directly.
+- **Every client has the same rights.** `:send` applies to all of them.
+- **Without `--token-file`**, any user or program on the host can connect.
+- **`capture` saves on the IR host**, where a remote client cannot read the file.
+  `ir_receive` returns its timings directly.
+- If a client that uses an MCP protocol before 2026-07-28 loses its connection,
+  the call it was making still runs to its end (a send takes 30 s at most, a
+  receive or capture 60 s). Cancelling a call works with every version.
+
+To start it at boot, for example as a systemd user service in
+`~/.config/systemd/user/lirc-mcp.service`:
+
+```ini
+[Unit]
+Description=lirc-mcp
+
+[Service]
+ExecStart=%h/.local/bin/lirc-mcp --device tv=usb:04d8:f58b:352:send \
+    --http 0.0.0.0:8765 --token-file %h/.config/lirc-mcp/tokens \
+    --log %h/.local/state/lirc-mcp/audit.jsonl
+Restart=on-failure
+
+[Install]
+WantedBy=default.target
+```
+
+```sh
+systemctl --user daemon-reload
+systemctl --user enable --now lirc-mcp
+sudo loginctl enable-linger "$USER"    # also run while you are not logged in
+```
+
+Prefer a `usb:` SPEC here: a `/dev/lircN` device must be present when the server
+starts.
+
 ## Tools
 
 All tools return structured results.
@@ -157,7 +242,8 @@ With `--log FILE` every call except `list_devices` appends a line such as:
 {"time": "2026-12-04T10:20:30.123+01:00", "event": "ir_send", "device": "tv", "timings_us": [9000, 4500, 560], "ir_ctl": null, "carrier_hz": null, "duty_cycle": 0, "repeat": 0, "repeat_gap_us": 40000, "ok": true, "result": {"values": 3, "duration_us": 14060, "carrier_hz": 38000, "...": "..."}}
 ```
 
-The server refuses to start if the log cannot be created.
+Calls made over HTTP with a token also have `"client": NAME`. The server refuses
+to start if the log cannot be created.
 
 ## Using the LIRC code in your own app
 

@@ -1,5 +1,13 @@
 # Changelog
 
+## Unreleased
+
+- `--http HOST:PORT` serves clients on other hosts over Streamable HTTP. Each
+  client has a named token in `--token-file`, required unless listening on a
+  loopback address; the Host and Origin headers are checked (`--allowed-host`
+  adds names).
+- The audit log records the client of each call made with a token.
+
 ## 0.1.0 (2026-12-04)
 
 First release.
