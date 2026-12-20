@@ -1,6 +1,7 @@
 """lirc_dev against a fake LIRC device."""
 
 import os
+import struct
 import threading
 import time
 
@@ -43,6 +44,35 @@ def test_receive_splits_bursts_on_silence(lirc):
         lirc.press([100, 200, 300], delay=0.3, timeout_marker=False)
         bursts = list(rx.bursts(0.8, gap=0.1))
     assert bursts == [NEC, [100, 200, 300]]
+
+
+@pytest.mark.parametrize(
+    "between, pause",
+    [
+        ([("TIMEOUT", 125), ("SPACE", 300)], 425),
+        # some drivers report the whole silence again
+        ([("TIMEOUT", 125), ("SPACE", 300), ("SPACE", 425)], 425),
+        ([("SPACE", 20), ("TIMEOUT", 125), ("SPACE", 300)], 425),
+        ([("TIMEOUT", 125)], None),
+    ],
+)
+def test_pause_between_bursts(lirc, between, pause):
+    samples = [("PULSE", 1), *between, ("PULSE", 2), ("TIMEOUT", 125)]
+    data = b"".join(
+        struct.pack("I", getattr(lirc_dev, f"MODE2_{kind}") << 24 | ms * 1000)
+        for kind, ms in samples
+    )
+    with lirc_dev.Receiver(lirc.path) as rx:
+        os.write(lirc.master, data)
+        got = [(burst, rx.pause_us) for burst in rx.bursts(0.3)]
+    assert got == [([1000], None), ([2000], pause and pause * 1000)]
+
+
+def test_receive_stops_within_an_endless_burst(lirc):
+    with lirc_dev.Receiver(lirc.path) as rx:
+        lirc.press([50] * 99, timeout_marker=False)
+        assert not list(rx.bursts(10, max_values=20))
+    assert rx.full
 
 
 def test_receive_nothing(lirc):

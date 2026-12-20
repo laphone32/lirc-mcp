@@ -71,8 +71,8 @@ def test_measure_carrier():
     assert any(abs(r - 36000) < 2000 for r in reports), reports
 
 
-def test_tools_end_to_end(tmp_path):
-    client = Client([f"ir={DEVICE}:send"], str(tmp_path / "captures"))
+def test_tools_end_to_end():
+    client = Client([f"ir={DEVICE}:send"])
     received = {}
     listener = threading.Thread(
         target=lambda: received.update(
@@ -85,3 +85,13 @@ def test_tools_end_to_end(tmp_path):
     listener.join()
     assert sent["values"] == len(NEC)
     assert received["received"] and _close_to(received["timings_us"], NEC)
+
+
+def test_capture_reports_the_pause():
+    client = Client([f"ir={DEVICE}:send"])
+    # longer than the driver's timeout, so it ends the first burst
+    _send_later(DEVICE, NEC, 38000, repeat=1, gap_us=300_000)
+    first, second = client("capture", device="ir", seconds=2)["bursts"]
+    assert first["pause_us"] is None and second["pause_us"] >= 250_000
+    for burst in (first, second):
+        assert _close_to(lirc_dev.parse_timings(burst["ir_ctl"])[0], NEC)

@@ -2,7 +2,6 @@
 
 import asyncio
 import json
-import os
 import sys
 
 import pytest
@@ -45,9 +44,8 @@ def test_scan_hints_at_blacklisted_ir_driver(monkeypatch, capsys, fake_sysfs):
     assert "is its IR driver blacklisted" in capsys.readouterr().out
 
 
-def test_stdio_server(capture_dir, tmp_path):
+def test_stdio_server(tmp_path):
     """The real entry point, spoken to by an MCP client over stdio."""
-    os.makedirs(os.path.dirname(capture_dir))
     # pylint: disable=import-outside-toplevel
     from mcp import ClientSession, StdioServerParameters
     from mcp.client.stdio import stdio_client
@@ -60,8 +58,6 @@ def test_stdio_server(capture_dir, tmp_path):
             "lirc_mcp",
             "--device",
             "ir=usb:dead:beef",  # absent devices are fine at startup
-            "--capture-dir",
-            capture_dir,
             "--log",
             str(tmp_path / "audit.jsonl"),
         ],
@@ -98,39 +94,6 @@ def test_unusable_log_stops_startup(monkeypatch, capsys, tmp_path):
     log = str(tmp_path / "file" / "audit.jsonl")  # parent is not a directory
     assert run_main(monkeypatch, "--device", "usb:dead:beef", "--log", log) == 1
     assert "cannot write the log" in capsys.readouterr().err
-
-
-@pytest.mark.parametrize(
-    "setup, message",
-    [
-        ("no parent", "missing or not a plain directory"),
-        ("file", "not a plain directory"),
-        ("symlink", "not a plain directory"),
-    ],
-)
-def test_unusable_capture_dir_stops_startup(
-    monkeypatch, capsys, tmp_path, setup, message
-):
-    cap = tmp_path / "work" / "caps"
-    if setup != "no parent":
-        cap.parent.mkdir()
-    if setup == "file":
-        cap.write_text("")
-    elif setup == "symlink":
-        cap.symlink_to(tmp_path)
-    args = ("--device", "usb:dead:beef", "--capture-dir", str(cap))
-    assert run_main(monkeypatch, *args) == 1
-    err = capsys.readouterr().err
-    assert "cannot save captures" in err and message in err
-
-
-def test_check_capture_dir_creates_nothing(tmp_path):
-    cap = tmp_path / "caps"
-    server.check_capture_dir(str(cap))
-    assert not cap.exists()
-    cap.mkdir()
-    server.check_capture_dir(str(cap))
-    assert not list(cap.iterdir())
 
 
 def test_version(monkeypatch, capsys):

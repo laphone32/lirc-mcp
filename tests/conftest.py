@@ -137,18 +137,12 @@ def fixture_lirc(monkeypatch):
     dev.close()
 
 
-@pytest.fixture(name="capture_dir")
-def fixture_capture_dir(tmp_path):
-    """The capture directory."""
-    return str(tmp_path / "work" / "captures")
-
-
 class Client:
     """Calls the server's tools in-process."""
 
-    def __init__(self, specs, capture_dir, log_path=None):
+    def __init__(self, specs, log_path=None):
         self.server = server.build_server(
-            server.load_devices(specs), capture_dir, server.AuditLog(log_path)
+            server.load_devices(specs), server.AuditLog(log_path)
         )
 
     def __call__(self, tool, **arguments):
@@ -168,11 +162,9 @@ class Client:
 
 
 @pytest.fixture(name="make_client")
-def fixture_make_client(capture_dir):
+def fixture_make_client():
     """Returns a factory: make_client(*specs) -> in-process server client."""
-    # its parent must exist; the directory itself may not
-    os.makedirs(os.path.dirname(capture_dir), exist_ok=True)
-    return lambda *specs: Client(specs, capture_dir)
+    return lambda *specs: Client(specs)
 
 
 @pytest.fixture(name="fake_sysfs")

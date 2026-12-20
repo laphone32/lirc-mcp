@@ -13,13 +13,13 @@ MEASURE = {"measure_carrier": True, "timeout": 0.4}
 
 
 @pytest.fixture(name="client")
-def fixture_client(lirc, tmp_path):
+def fixture_client(lirc):
     """A server with the fake device as 'ir' and again as 'twin'."""
     lirc.features |= lirc_dev.CAN_MEASURE_CARRIER
-    client = Client([f"ir={lirc.path}:send"], str(tmp_path / "captures"))
+    client = Client([f"ir={lirc.path}:send"])
     devices = server.load_devices([f"ir={lirc.path}:send"])
     devices["twin"] = dict(devices["ir"])  # a second alias of the same node
-    client.server = server.build_server(devices, str(tmp_path / "captures"))
+    client.server = server.build_server(devices)
     return client
 
 
