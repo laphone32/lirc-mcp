@@ -7,6 +7,7 @@
   loopback address; the Host and Origin headers are checked (`--allowed-host`
   adds names).
 - The audit log records the client of each call made with a token.
+- Fixed: `waited_s` of `ir_receive` is the time it waited, not the timeout.
 
 ## 0.1.0 (2026-12-04)
 

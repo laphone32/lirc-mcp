@@ -36,6 +36,7 @@ import re
 import stat
 import sys
 import threading
+import time
 
 try:  # pydantic (used by mcp) needs this TypedDict before Python 3.12
     from typing_extensions import TypedDict
@@ -980,6 +981,7 @@ def build_server(devices, capture_dir=None, log=None, tokens=None):
             target = lirc_device(device)
             wait = clamp(timeout, MIN_RECEIVE_SECONDS, MAX_RECEIVE_SECONDS)
             with measuring(target, device, measure_carrier):
+                started = time.monotonic()
                 bursts, carrier, overflow, notes = _receive(
                     target,
                     wait,
@@ -988,6 +990,7 @@ def build_server(devices, capture_dir=None, log=None, tokens=None):
                     measure=measure_carrier,
                     stop=stop,
                 )
+                waited = time.monotonic() - started
             burst = bursts[0] if bursts else []
             return {
                 "device": device,
@@ -998,7 +1001,7 @@ def build_server(devices, capture_dir=None, log=None, tokens=None):
                 "ir_ctl": lirc_dev.format_timings(burst),
                 "carrier_hz": carrier,
                 "overflow": overflow,
-                "waited_s": wait,
+                "waited_s": round(waited, 2),
                 "notes": notes,
             }
 

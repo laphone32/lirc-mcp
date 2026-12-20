@@ -40,13 +40,14 @@ def test_ir_receive(client, lirc):
     assert result["values"] == 7 and result["duration_us"] == sum(NEC)
     assert result["ir_ctl"] == "+9000 -4500 +560 -560 +560 -1690 +560"
     assert result["carrier_hz"] is None and not result["overflow"]
+    assert 0.1 <= result["waited_s"] < 2  # until the burst, not the timeout
 
 
 def test_ir_receive_timeout(client, lirc):
     del lirc
     result = client("ir_receive", device="ir", timeout=0.3)
     assert not result["received"] and result["timings_us"] == []
-    assert result["waited_s"] == 0.3
+    assert 0.3 <= result["waited_s"] < 1
 
 
 def test_ir_send(client, lirc):
