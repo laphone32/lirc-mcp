@@ -1,6 +1,6 @@
 # Changelog
 
-## Unreleased
+## 0.2.0 (2026-12-20)
 
 - `--http HOST:PORT` serves clients on other hosts over Streamable HTTP. Each
   client has a named token in `--token-file`, required unless listening on a

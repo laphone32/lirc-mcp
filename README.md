@@ -76,7 +76,7 @@ uvx --from git+https://github.com/laphone32/lirc-mcp lirc-mcp --scan
 uvx --from git+https://github.com/laphone32/lirc-mcp lirc-mcp --device /dev/lirc0:send
 ```
 
-Pin a tag or commit (`...lirc-mcp@v0.1.0`) for code you run with device
+Pin a tag or commit (`...lirc-mcp@v0.2.0`) for code you run with device
 access. With pip: `pip install git+https://github.com/laphone32/lirc-mcp`,
 then run `lirc-mcp`.
 
