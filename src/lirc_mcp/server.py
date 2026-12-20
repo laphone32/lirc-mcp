@@ -7,7 +7,7 @@ Receiving is always allowed; sending needs :send.
 Stopping the server is what takes the access away.
 
 Usage:
-  lirc-mcp --device SPEC [--device SPEC ...] [--capture-dir DIR] [--log FILE]
+  lirc-mcp --device SPEC [--device SPEC ...] [--log FILE]
                                     run as an MCP stdio server
   lirc-mcp --device SPEC ... --http HOST:PORT [--token-file FILE]
            [--allowed-host HOST ...]
@@ -28,7 +28,6 @@ product name, e.g. usb-infrared-transceiver.
 import argparse
 import contextlib
 import datetime
-import errno
 import json
 import math
 import os
@@ -37,6 +36,7 @@ import stat
 import sys
 import threading
 import time
+from typing import Literal
 
 try:  # pydantic (used by mcp) needs this TypedDict before Python 3.12
     from typing_extensions import TypedDict
@@ -69,8 +69,10 @@ MAX_RECEIVE_SECONDS = 60.0
 DEFAULT_GAP_SECONDS = 0.15  # silence that ends a burst without timeout marker
 MIN_GAP_SECONDS = 0.01
 MAX_GAP_SECONDS = 5.0
-MAX_CAPTURE_SECONDS = 60.0
-MAX_CAPTURE_SUMMARY = 20  # bursts listed in capture results
+MAX_CAPTURE_SECONDS = 30.0
+# Recording stops here, so that an agent can read the result in one piece
+MAX_CAPTURE_VALUES = 5000
+MAX_CAPTURE_BURSTS = 250
 ALIAS_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_-]*$")
 SPEC_RE = re.compile(
     r"^(?:(?P<alias>[^=]*)=)?"
@@ -515,92 +517,6 @@ def clamp(value, low, high):
     return max(low, min(value, high))
 
 
-_NOFOLLOW_DIR = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW | os.O_CLOEXEC
-
-
-def _open_capture_parent(capture_dir):
-    """Returns (fd of the parent of capture_dir, name of capture_dir in it)."""
-    parent, name = os.path.split(os.path.abspath(capture_dir))
-    try:
-        return os.open(parent, _NOFOLLOW_DIR), name
-    except OSError as e:
-        raise DeviceError(
-            f"the parent of {capture_dir} is missing or not a plain directory:"
-            f" {e}"
-        ) from e
-
-
-def _open_capture_dir(capture_dir, parent_fd, name):
-    """Returns an fd of capture_dir, refusing a symlink."""
-    try:
-        return os.open(name, _NOFOLLOW_DIR, dir_fd=parent_fd)
-    except OSError as e:
-        raise DeviceError(
-            f"{capture_dir} is not a plain directory (symlink?): {e}"
-        ) from e
-
-
-def check_capture_dir(capture_dir):
-    """Raises DeviceError if captures could not be saved; creates nothing."""
-    parent_fd, name = _open_capture_parent(capture_dir)
-    try:
-        try:
-            os.stat(name, dir_fd=parent_fd, follow_symlinks=False)
-        except FileNotFoundError:
-            target = os.path.dirname(os.path.abspath(capture_dir))
-        else:
-            os.close(_open_capture_dir(capture_dir, parent_fd, name))
-            target = capture_dir
-    finally:
-        os.close(parent_fd)
-    if not os.access(target, os.W_OK | os.X_OK):
-        raise DeviceError(f"no permission to write in {target}")
-
-
-def write_capture(capture_dir, stem, ext, data):
-    """Creates a new file in capture_dir without following symlinks.
-
-    Others, such as the agent, may be able to write to capture_dir, and could
-    plant symlinks (for the directory itself or a predictable file name) to
-    make this process overwrite files elsewhere. Opening relative to a
-    directory fd with O_NOFOLLOW | O_EXCL rules that out. Returns the path
-    written.
-    """
-    parent_fd, name = _open_capture_parent(capture_dir)
-    try:
-        try:
-            os.mkdir(name, 0o755, dir_fd=parent_fd)
-        except FileExistsError:
-            pass
-        dir_fd = _open_capture_dir(capture_dir, parent_fd, name)
-    finally:
-        os.close(parent_fd)
-    try:
-        flags = os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW
-        for n in range(100):
-            fname = f"{stem}{f'-{n}' if n else ''}.{ext}"
-            try:
-                fd = os.open(fname, flags | os.O_CLOEXEC, 0o644, dir_fd=dir_fd)
-            except FileExistsError:
-                continue
-            except OSError as e:
-                if e.errno == errno.ELOOP:
-                    continue
-                raise
-            with os.fdopen(fd, "wb") as f:
-                f.write(data)
-            return os.path.join(capture_dir, fname)
-        raise DeviceError(f"no free file name for {stem} in {capture_dir}")
-    finally:
-        os.close(dir_fd)
-
-
-def capture_stem(alias, tag):
-    """Returns '<alias>-<timestamp>[-<tag>]' for a capture file name."""
-    stamp = datetime.datetime.now().strftime("%Y%m%d-%H%M%S")
-    return f"{alias}-{stamp}{'-' + tag if tag else ''}"
-
-
 # ---------------------------------------------------------------------------
 # Audit log
 # ---------------------------------------------------------------------------
@@ -685,13 +601,14 @@ class Limits(TypedDict):
     max_repeat_gap_us: int
     max_receive_seconds: float
     max_capture_seconds: float
+    max_capture_values: int
+    max_capture_bursts: int
 
 
 class DeviceList(TypedDict):
     """Result of list_devices."""
 
     devices: list[DeviceInfo]
-    capture_dir: str | None
     limits: Limits
 
 
@@ -722,9 +639,11 @@ class Sent(TypedDict):
     notes: list[str]
 
 
-class BurstSummary(TypedDict):
-    """Size of one captured burst."""
+class Burst(TypedDict):
+    """One captured burst."""
 
+    pause_us: int | None
+    ir_ctl: str
     values: int
     duration_us: int
 
@@ -733,10 +652,10 @@ class Captured(TypedDict):
     """Result of capture."""
 
     device: str
-    path: str
-    seconds: float
     burst_count: int
-    bursts: list[BurstSummary]
+    bursts: list[Burst]
+    stopped: Literal["time", "size"]
+    recorded_s: float
     carrier_hz: int | None
     overflow: bool
     notes: list[str]
@@ -826,22 +745,47 @@ class DeviceLocks:
             lock.release()
 
 
-def _receive(target, duration, gap, *, first_only, measure, stop):
-    """Returns (bursts, carrier_hz, overflow, notes) received from a device.
+def _receive(  # pylint: disable=too-many-arguments
+    target,
+    duration,
+    gap,
+    *,
+    measure,
+    stop,
+    first_only=False,
+    max_values=None,
+    max_bursts=None,
+):
+    """Returns ([(burst, pause before it)], closed Receiver, seconds it took).
 
-    target is (path, check of the opened node).
+    target is (path, check of the opened node). The other attributes of the
+    Receiver (carrier_hz, full, ...) tell the rest.
     """
+    started = time.monotonic()
+    found = []
     try:
         with lirc_dev.Receiver(*target, measure_carrier=measure) as rx:
-            bursts = list(
-                rx.bursts(duration, gap, first_only=first_only, stop=stop)
-            )
-            return bursts, rx.carrier_hz, rx.overflow, rx.notes
+            for burst in rx.bursts(
+                duration,
+                gap,
+                first_only=first_only,
+                stop=stop,
+                max_values=max_values,
+            ):
+                found.append((burst, rx.pause_us))
+                if len(found) == max_bursts:
+                    rx.full = True
+                    break
+            if rx.cut:
+                rx.notes.append(
+                    "time was up during the last burst: it may be incomplete"
+                )
+            return found, rx, round(time.monotonic() - started, 2)
     except lirc_dev.LircError as e:
         raise DeviceError(str(e)) from e
 
 
-def build_server(devices, capture_dir=None, log=None, tokens=None):
+def build_server(devices, log=None, tokens=None):
     """Returns the MCP server for {alias: device} (tests call its tools).
 
     tokens, {client name: token}, are required of HTTP clients if given.
@@ -860,8 +804,9 @@ def build_server(devices, capture_dir=None, log=None, tokens=None):
             "Access to infrared (LIRC) devices attached to the user's host."
             " Start with list_devices. ir_receive/ir_send use timings in"
             " microseconds (pulse, space, pulse, ..., pulse); ir_send also"
-            " takes ir-ctl text such as a line of a capture file. capture"
-            " records many bursts to a file."
+            " takes ir-ctl text. Use capture instead of ir_receive for"
+            " several buttons, or if one press may send several bursts"
+            " (e.g. air conditioners)."
         ),
         **(http_transport.auth_options(tokens) if tokens else {}),
     )
@@ -926,7 +871,7 @@ def build_server(devices, capture_dir=None, log=None, tokens=None):
         """Lists the devices this server may use.
 
         Shows presence, USB identity, device features, whether sending is
-        allowed, the limits, and where captures are saved.
+        allowed, and the limits.
         """
 
         def body():
@@ -934,7 +879,6 @@ def build_server(devices, capture_dir=None, log=None, tokens=None):
                 "devices": [
                     _device_info(alias, dev) for alias, dev in devices.items()
                 ],
-                "capture_dir": capture_dir,
                 "limits": {
                     "max_send_values": MAX_SEND_VALUES,
                     "max_send_duration_us": lirc_dev.MAX_SEND_DURATION_US,
@@ -942,6 +886,8 @@ def build_server(devices, capture_dir=None, log=None, tokens=None):
                     "max_repeat_gap_us": MAX_REPEAT_GAP_US,
                     "max_receive_seconds": MAX_RECEIVE_SECONDS,
                     "max_capture_seconds": MAX_CAPTURE_SECONDS,
+                    "max_capture_values": MAX_CAPTURE_VALUES,
+                    "max_capture_bursts": MAX_CAPTURE_BURSTS,
                 },
             }
 
@@ -967,6 +913,10 @@ def build_server(devices, capture_dir=None, log=None, tokens=None):
         pulse; ir_ctl is the same burst as text ('+9000 -4500 ...').
         received is false if nothing arrived in time.
 
+        Returns after the first burst. If a press sends several bursts with
+        long pauses, as some air conditioners do, the others are missed: use
+        capture for those, or if sending the burst back has no effect.
+
         Args:
             device: alias from list_devices.
             timeout: how long to wait for a burst, in seconds (max 60).
@@ -981,8 +931,7 @@ def build_server(devices, capture_dir=None, log=None, tokens=None):
             target = lirc_device(device)
             wait = clamp(timeout, MIN_RECEIVE_SECONDS, MAX_RECEIVE_SECONDS)
             with measuring(target, device, measure_carrier):
-                started = time.monotonic()
-                bursts, carrier, overflow, notes = _receive(
+                found, rx, waited = _receive(
                     target,
                     wait,
                     clamp(gap, MIN_GAP_SECONDS, MAX_GAP_SECONDS),
@@ -990,8 +939,7 @@ def build_server(devices, capture_dir=None, log=None, tokens=None):
                     measure=measure_carrier,
                     stop=stop,
                 )
-                waited = time.monotonic() - started
-            burst = bursts[0] if bursts else []
+            burst = found[0][0] if found else []
             return {
                 "device": device,
                 "received": bool(burst),
@@ -999,10 +947,10 @@ def build_server(devices, capture_dir=None, log=None, tokens=None):
                 "values": len(burst),
                 "duration_us": sum(burst),
                 "ir_ctl": lirc_dev.format_timings(burst),
-                "carrier_hz": carrier,
-                "overflow": overflow,
-                "waited_s": round(waited, 2),
-                "notes": notes,
+                "carrier_hz": rx.carrier_hz,
+                "overflow": rx.overflow,
+                "waited_s": waited,
+                "notes": rx.notes,
             }
 
         args = {
@@ -1035,7 +983,7 @@ def build_server(devices, capture_dir=None, log=None, tokens=None):
         """Transmits an IR burst, if sending is allowed (see list_devices).
 
         Give the burst either as timings_us or as ir_ctl text, e.g. the
-        ir_ctl of ir_receive or one line of a capture file. Fails at once if
+        ir_ctl of ir_receive or of one burst of capture. Fails at once if
         another call is sending on the device.
 
         Args:
@@ -1111,80 +1059,70 @@ def build_server(devices, capture_dir=None, log=None, tokens=None):
         return await run_tool("ir_send", args, body)
 
     @mcp.tool(
-        title="Record IR to a file",
+        title="Record IR bursts",
         annotations=ToolAnnotations(
-            title="Record IR to a file",
-            read_only_hint=False,
-            destructive_hint=False,
-            idempotent_hint=False,
+            title="Record IR bursts",
+            read_only_hint=True,
             open_world_hint=False,
         ),
     )
     async def capture(
-        device: str,
-        seconds: float,
-        label: str = "",
-        measure_carrier: bool = False,
+        device: str, seconds: float, measure_carrier: bool = False
     ) -> Captured:
-        """Records IR bursts for a while into a new file in the capture_dir.
+        """Records all IR bursts for a while and returns them in order.
 
-        One burst per line in ir-ctl format ('+9000 -4500 ...'); a line can
-        be passed to ir_send as ir_ctl, or replayed with `ir-ctl -s`.
+        For several buttons, or one press that sends several bursts. Always
+        takes the given time, unless the result gets too large: stopped is
+        then 'size' instead of 'time', and the burst that did not fit is left
+        out; call again to record more.
+
+        Each burst has ir_ctl text, which ir_send takes, and pause_us, the
+        approximate silence before it (null for the first, or if unknown). To
+        send bursts that belong together as one, join them with the pause:
+        '<ir_ctl> -<pause_us> <ir_ctl>', if that is within the limits of
+        ir_send (see list_devices).
 
         Args:
             device: alias from list_devices.
-            seconds: how long to record (max 60).
-            label: short name added to the file name (letters, digits, -, _).
+            seconds: how long to record (max 30).
             measure_carrier: ask the device to measure the carrier (see
                 ir_receive).
         """
 
         def body(stop):
-            if not capture_dir:
-                raise DeviceError(
-                    "capture is disabled: the server was started without"
-                    " --capture-dir"
-                )
-            tag = re.sub(r"[^A-Za-z0-9_-]", "", label)[:40]
             target = lirc_device(device)
-            duration = clamp(seconds, 0.0, MAX_CAPTURE_SECONDS)
             with measuring(target, device, measure_carrier):
-                bursts, carrier, overflow, notes = _receive(
+                found, rx, recorded = _receive(
                     target,
-                    duration,
+                    clamp(seconds, 0.0, MAX_CAPTURE_SECONDS),
                     DEFAULT_GAP_SECONDS,
-                    first_only=False,
                     measure=measure_carrier,
                     stop=stop,
+                    max_values=MAX_CAPTURE_VALUES,
+                    max_bursts=MAX_CAPTURE_BURSTS,
                 )
-            text = (
-                f"# {device}: {len(bursts)} IR bursts in {duration:.1f}s;"
-                " one burst per line, µs, ir-ctl format\n"
-            )
-            if carrier:
-                text += f"# carrier {carrier} Hz\n"
-            text += "".join(lirc_dev.format_timings(b) + "\n" for b in bursts)
-            out_path = write_capture(
-                capture_dir, capture_stem(device, tag), "txt", text.encode()
-            )
             return {
                 "device": device,
-                "path": out_path,
-                "seconds": duration,
-                "burst_count": len(bursts),
+                "burst_count": len(found),
                 "bursts": [
-                    {"values": len(b), "duration_us": sum(b)}
-                    for b in bursts[:MAX_CAPTURE_SUMMARY]
+                    {
+                        "pause_us": pause,
+                        "ir_ctl": lirc_dev.format_timings(burst),
+                        "values": len(burst),
+                        "duration_us": sum(burst),
+                    }
+                    for burst, pause in found
                 ],
-                "carrier_hz": carrier,
-                "overflow": overflow,
-                "notes": notes,
+                "stopped": "size" if rx.full else "time",
+                "recorded_s": recorded,
+                "carrier_hz": rx.carrier_hz,
+                "overflow": rx.overflow,
+                "notes": rx.notes,
             }
 
         args = {
             "device": device,
             "seconds": seconds,
-            "label": label,
             "measure_carrier": measure_carrier,
         }
         return await run_tool("capture", args, body)
@@ -1254,9 +1192,6 @@ def main():
         help="a device the agent may use (repeatable)",
     )
     parser.add_argument(
-        "--capture-dir", help="where capture() writes files (off if unset)"
-    )
-    parser.add_argument(
         "--log",
         metavar="FILE",
         help="append one JSON line per tool call to FILE (audit log)",
@@ -1322,12 +1257,6 @@ def main():
         for alias, dev in devices.items():
             print(describe(alias, dev))
         return 0
-    if args.capture_dir:
-        try:
-            check_capture_dir(args.capture_dir)
-        except (DeviceError, OSError) as e:
-            print(f"lirc-mcp: cannot save captures: {e}", file=sys.stderr)
-            return 1
     try:
         log = AuditLog(args.log)
     except OSError as e:
@@ -1348,12 +1277,12 @@ def main():
     )
     if http:
         http_transport.serve(
-            build_server(devices, args.capture_dir, log, http["tokens"]),
+            build_server(devices, log, http["tokens"]),
             http["address"],
             http["hosts"],
         )
     else:
-        build_server(devices, args.capture_dir, log).run()
+        build_server(devices, log).run()
     return 0
 
 

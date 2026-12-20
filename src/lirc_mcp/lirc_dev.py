@@ -147,6 +147,32 @@ def info(path, check=None):
         os.close(fd)
 
 
+class _Silence:
+    """Works out the silence between bursts from what the kernel reports.
+
+    After a timeout marker, whose value is the silence so far, the kernel
+    first reports the time from the marker to the next signal. Some drivers
+    then report the whole silence once more, so the values are not added up.
+    """
+
+    def __init__(self):
+        self.so_far = 0
+        self.marked = False
+        self.longest = 0
+
+    def marker(self, value):
+        """Takes a timeout marker."""
+        self.so_far = max(self.so_far, value)
+        self.marked = True
+
+    def space(self, value):
+        """Takes a space that is not part of a burst."""
+        if self.marked:
+            value += self.so_far
+            self.marked = False
+        self.longest = max(self.longest, value)
+
+
 class Receiver:
     """Reads mode2 samples and splits them into bursts (one IR message each)."""
 
@@ -160,6 +186,9 @@ class Receiver:
         self.fd = _open(path, os.O_RDONLY | os.O_NONBLOCK, check)
         self.carrier_hz = None
         self.overflow = False
+        self.pause_us = None  # silence before the burst last yielded, if known
+        self.cut = False  # time was up before the last burst had ended
+        self.full = False  # max_values was reached
         self.notes = []
         self.measuring = False
         try:
@@ -190,24 +219,48 @@ class Receiver:
     def __exit__(self, *_):
         self.close()
 
-    def bursts(self, duration, gap=0.15, first_only=False, stop=None):
+    def bursts(  # pylint: disable=too-many-arguments
+        self,
+        duration,
+        gap=0.15,
+        first_only=False,
+        stop=None,
+        *,
+        max_values=None,
+    ):
         """Yields bursts received within duration seconds.
 
         A burst ends with a kernel timeout sample or `gap` seconds of silence.
         stop is an optional threading.Event: once set, LircError("cancelled")
-        is raised within about 20 ms.
+        is raised within about 20 ms. Receiving ends early, without the burst
+        in progress, when the bursts would exceed max_values in total.
+
+        As each burst is yielded, self.pause_us is the silence before it as
+        reported by the kernel (approximate; None for the first burst).
         """
         deadline = time.monotonic() + duration
         burst, last, pending = [], 0.0, b""
+        total, silence, pause = 0, None, None
+
+        def finish():
+            nonlocal burst, total, silence
+            done = _finish(burst)
+            silence = _Silence()
+            silence.so_far = sum(burst[len(done) :])  # the space dropped
+            silence.longest = silence.so_far
+            burst = []
+            total += len(done)
+            self.pause_us = pause
+            return done
+
         while True:
             if stop is not None and stop.is_set():
                 raise LircError("cancelled")
             now = time.monotonic()
             if burst and now - last >= gap:
-                yield _finish(burst)
+                yield finish()
                 if first_only:
                     return
-                burst = []
             if now >= deadline:
                 break
             ready, _, _ = select.select(
@@ -228,21 +281,31 @@ class Receiver:
             for (sample,) in struct.iter_unpack("I", samples):
                 kind, value = sample >> 24, sample & VALUE_MASK
                 if kind == MODE2_PULSE:
+                    if not burst:
+                        pause = (silence and silence.longest) or None
                     _append(burst, value, pulse=True)
                 elif kind == MODE2_SPACE:
-                    if burst:  # ignore the long space before a burst
+                    if burst:  # else it is the silence before a burst
                         _append(burst, value, pulse=False)
+                    elif silence:
+                        silence.space(value)
                 elif kind == MODE2_FREQUENCY:
                     self.carrier_hz = value
                 elif kind == MODE2_OVERFLOW:
                     self.overflow = True
-                elif kind == MODE2_TIMEOUT and burst:
-                    yield _finish(burst)
-                    if first_only:
-                        return
-                    burst = []
+                elif kind == MODE2_TIMEOUT:
+                    if burst:
+                        yield finish()
+                        if first_only:
+                            return
+                    if silence:
+                        silence.marker(value)
+                if max_values is not None and total + len(burst) > max_values:
+                    self.full = True
+                    return
         if burst:
-            yield _finish(burst)
+            self.cut = True
+            yield finish()
 
 
 def _append(burst, value, pulse):
@@ -361,15 +424,15 @@ def _is_number(word):
 def parse_timings(text):
     """Parses ir-ctl text into (timings, carrier_hz or None).
 
-    Accepts '+9000 -4500 +560' (as format_timings and capture files write
-    it) and the 'pulse 9000' / 'space 4500' / 'carrier 38000' lines of
-    `ir-ctl -r` and mode2. '#' starts a comment; 'timeout N' is ignored.
+    Accepts '+9000 -4500 +560' (as format_timings writes it) and the
+    'pulse 9000' / 'space 4500' / 'carrier 38000' lines of `ir-ctl -r` and
+    mode2. '#' starts a comment; 'timeout N' is ignored.
     Leading and trailing spaces are dropped, so the result starts and ends
     with a pulse.
 
     A '+'/'-' burst may wrap over lines, but a line must not begin with the
     same kind (pulse or space) that ended the one before: those are separate
-    bursts, such as two lines of a capture file, and are refused.
+    bursts, such as two bursts of a capture, and are refused.
     """
     burst, carrier, words = [], None, []
     line_starts = set()  # indexes in words of the first word of each line
@@ -397,7 +460,7 @@ def parse_timings(text):
         if burst and i in line_starts and pulse == (len(burst) % 2 == 1):
             raise LircError(
                 f"a line starting with {words[i]!r} does not continue the one"
-                " before: give one burst at a time (e.g. one capture line)"
+                " before: give one burst at a time, or the pause between them"
             )
         if burst or pulse:
             _append(burst, int(word[1:]), pulse=pulse)

@@ -25,8 +25,7 @@ It runs on the host that has the IR device, started by an MCP client there, or
 - **Audit log.** `--log FILE` appends a JSON line per tool call (except
   `list_devices`), including the timings sent. Keep it where the agent cannot
   write.
-- **Captures.** Files are created only in `--capture-dir`, never following
-  symlinks or overwriting. The agent must not be able to write above it.
+- **No files.** The server writes nothing but the audit log.
 - **Local by default.** With `--http`, it refuses to listen on a network address
   without client tokens (see [over HTTP](#over-http-from-other-hosts)).
 - **Limits.** Sizes, durations and repeats are capped (see `list_devices`).
@@ -82,7 +81,7 @@ access. With pip: `pip install git+https://github.com/laphone32/lirc-mcp`,
 then run `lirc-mcp`.
 
 ```
-lirc-mcp --device SPEC [--device SPEC ...] [--capture-dir DIR] [--log FILE]
+lirc-mcp --device SPEC [--device SPEC ...] [--log FILE]
 lirc-mcp --device SPEC ... --http HOST:PORT [--token-file FILE] [--allowed-host HOST ...]
 lirc-mcp --resolve --device SPEC ...   # check devices, print the pinned SPECs
 lirc-mcp --scan                        # list USB LIRC devices (or why none)
@@ -94,14 +93,11 @@ lirc-mcp --version
 `tv=usb:04d8:f58b:352:send`. The alias is what the agent sees; it defaults to
 the USB product name. Each explicit alias may be used only once.
 
-The parent of `--capture-dir` must already exist; the server refuses to start
-if captures could not be saved there. For example, with an alias, captures and
-an audit log:
+For example, with an alias and an audit log:
 
 ```sh
 uvx --from git+https://github.com/laphone32/lirc-mcp lirc-mcp \
     --device tv=/dev/lirc0:send \
-    --capture-dir ~/ir-captures \
     --log ~/.local/state/lirc-mcp/audit.jsonl
 ```
 
@@ -138,9 +134,6 @@ sbx mcp add ir --command uvx \
 sbx mcp load ir --sandbox my-sandbox
 # later: sbx mcp unload ir --sandbox my-sandbox && sbx mcp rm ir
 ```
-
-To use `capture`, also pass `--args=--capture-dir --args=DIR`, where `DIR` is in
-a folder shared with the sandbox at the same path.
 
 ### Over HTTP, from other hosts
 
@@ -188,11 +181,9 @@ Good to know:
   expose the port to the internet directly.
 - **Every client has the same rights.** `:send` applies to all of them.
 - **Without `--token-file`**, any user or program on the host can connect.
-- **`capture` saves on the IR host**, where a remote client cannot read the file.
-  `ir_receive` returns its timings directly.
 - If a client that uses an MCP protocol before 2026-07-28 loses its connection,
-  the call it was making still runs to its end (a send takes 30 s at most, a
-  receive or capture 60 s). Cancelling a call works with every version.
+  the call it was making still runs to its end (a send or capture takes about
+  30 s at most, a receive 60 s). Cancelling a call works with every version.
 
 To start it at boot, for example as a systemd user service in
 `~/.config/systemd/user/lirc-mcp.service`:
@@ -226,10 +217,16 @@ All tools return structured results.
 
 | Tool | What it does |
 |---|---|
-| `list_devices` | The allowed devices: presence, USB identity, kernel features, receive settings, whether sending is allowed; the limits and the capture directory. |
+| `list_devices` | The allowed devices: presence, USB identity, kernel features, receive settings, whether sending is allowed; the limits. |
 | `ir_receive` | Waits for one IR burst (e.g. a button press) and returns its timings in µs (pulse, space, ..., pulse), the same as `ir-ctl` text, and the carrier if measured (`measure_carrier`). |
 | `ir_send` | Transmits a burst given as `timings_us` or as `ir-ctl` text (`+9000 -4500 ...`, or `pulse`/`space`/`carrier` lines); `repeat` sends it again after `repeat_gap_us`, like a held button. One burst per call. Needs `:send`. |
-| `capture` | Records bursts for up to 60 s into a new file in `--capture-dir`, one burst per line in `ir-ctl` format; a line can be passed back to `ir_send`. |
+| `capture` | Records every burst for up to 30 s and returns them as `ir-ctl` text, each with the pause before it. For several buttons, or a press that sends several bursts. Stops early (`stopped: "size"`) at 5000 values or 250 bursts. |
+
+`ir_receive` returns after the first burst. Some remotes, such as those of air
+conditioners, send several per press; if the pause between them is longer than
+the driver's timeout (`timeout_us` in `list_devices`), only `capture` gets them
+all. To send them back as one, join them with the pause (`+560 -80000 +9000`),
+as long as the whole lasts 0.5 s at most. The pause is approximate.
 
 `ir_receive`, `capture` and `ir_send` stop promptly when the client cancels the
 call.
